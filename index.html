@@ -42,8 +42,8 @@
     word-wrap: break-word;
     font-weight: 600;
     text-align: center;
-    padding-top: 100vh; /* so text starts below the fold, scrolls up into view */
-    padding-bottom: 100vh;
+    /* padding-top/bottom set from JS to match the prompt box's own height, so the
+       first/last line scrolls fully into and out of view through that box */
   }
 
   #guideLine {
@@ -51,7 +51,7 @@
     left: 0;
     right: 0;
     height: 2px;
-    background: rgba(255,0,60,0.55);
+    background: rgba(255,0,60,0.6);
     pointer-events: none;
     z-index: 20;
   }
@@ -63,26 +63,28 @@
     background: rgba(255,255,255,0.06);
     pointer-events: none;
     z-index: 15;
-    border-top: 1px solid rgba(255,255,255,0.15);
-    border-bottom: 1px solid rgba(255,255,255,0.15);
+    border-top: 1px solid rgba(255,255,255,0.12);
+    border-bottom: 1px solid rgba(255,255,255,0.12);
   }
 
   .mirror-h { transform: scaleX(-1); }
   .mirror-v { transform: scaleY(-1); }
   .mirror-hv { transform: scale(-1,-1); }
 
-  /* Nested wrappers keep scroll / mirror / horizontal-offset transforms independent
-     so setting one never clobbers the others (they're separate CSS properties on separate elements).
-     mirrorWrapper carries the explicit z-index so the whole text layer stacks above the
-     camera video directly, instead of relying on z-index bubbling up from the nested track. */
-  #mirrorWrapper {
+  /* The compact reading box, docked near the top of the screen close to the camera
+     lens — like a dedicated teleprompter window rather than full-screen scrolling
+     text, so the live camera feed stays visible all around it. */
+  #promptBox {
     position: absolute;
-    inset: 0;
+    overflow: hidden;
+    border-radius: 18px;
+    background: rgba(0,0,0,0.6);
+    box-shadow: 0 0 0 1px rgba(255,255,255,0.08), 0 8px 24px rgba(0,0,0,0.4);
     z-index: 2;
   }
-  #offsetWrapper {
-    position: absolute;
-    inset: 0;
+
+  #mirrorWrapper {
+    position: relative;
   }
 
   #cameraFeed {
@@ -198,10 +200,10 @@
 <div id="prompterView" class="hidden fixed inset-0 bg-black">
   <div id="prompterViewport">
     <video id="cameraFeed" autoplay muted playsinline></video>
-    <div id="guideBand"></div>
-    <div id="guideLine"></div>
-    <div id="mirrorWrapper">
-      <div id="offsetWrapper">
+    <div id="promptBox">
+      <div id="guideBand"></div>
+      <div id="guideLine"></div>
+      <div id="mirrorWrapper">
         <div id="prompterTrack"></div>
       </div>
     </div>
@@ -288,13 +290,22 @@
       </div>
 
       <div class="flex flex-col gap-2 bg-gray-800 rounded-lg px-3 py-2.5">
-        <span class="text-sm text-gray-300">Posición del texto (acércalo a la cámara)</span>
+        <span class="text-sm text-gray-300">Posición del cuadro (acércalo a la cámara)</span>
         <div class="flex items-center gap-2">
           <button id="posLeftBtn" class="icon-btn flex-1 h-10 text-xs">◀ Cámara izq.</button>
           <button id="posCenterBtn" class="icon-btn flex-1 h-10 text-xs">● Centro</button>
           <button id="posRightBtn" class="icon-btn flex-1 h-10 text-xs">Cámara der. ▶</button>
         </div>
         <input id="hOffsetInput" type="range" min="-40" max="40" value="0" class="w-full">
+
+        <label class="flex items-center gap-3 text-sm text-gray-300 pt-1">
+          <span class="w-24 shrink-0">Altura (Y)</span>
+          <input id="boxTopInput" type="range" min="2" max="65" value="8" class="flex-1 min-w-0">
+        </label>
+        <label class="flex items-center gap-3 text-sm text-gray-300">
+          <span class="w-24 shrink-0">Tamaño cuadro</span>
+          <input id="boxHeightInput" type="range" min="12" max="75" value="24" class="flex-1 min-w-0">
+        </label>
       </div>
 
       <label class="flex items-center gap-3 text-sm text-gray-300 bg-gray-800 rounded-lg px-3 py-2.5">
@@ -337,8 +348,8 @@
   const clearBtn = document.getElementById("clearBtn");
 
   const viewport = document.getElementById("prompterViewport");
+  const promptBox = document.getElementById("promptBox");
   const mirrorWrapper = document.getElementById("mirrorWrapper");
-  const offsetWrapper = document.getElementById("offsetWrapper");
   const track = document.getElementById("prompterTrack");
   const guideLine = document.getElementById("guideLine");
   const guideBand = document.getElementById("guideBand");
@@ -360,6 +371,8 @@
   const posLeftBtn = document.getElementById("posLeftBtn");
   const posCenterBtn = document.getElementById("posCenterBtn");
   const posRightBtn = document.getElementById("posRightBtn");
+  const boxTopInput = document.getElementById("boxTopInput");
+  const boxHeightInput = document.getElementById("boxHeightInput");
 
   const elapsedTimeEl = document.getElementById("elapsedTime");
   const remainingTimeEl = document.getElementById("remainingTime");
@@ -398,7 +411,9 @@
     mirrorH: false,
     mirrorV: false,
     guide: true,
-    hOffset: 0,          // percent of viewport width, -40..40, shifts text column toward the camera lens
+    hOffset: 0,          // -40..40, shifts the whole prompt box left/right toward the camera lens
+    boxTop: 8,           // percent from top of screen
+    boxHeight: 24,       // percent of screen height
     voiceAutoPause: false,
     voiceSensitivity: 50 // 0..100, higher = reacts to quieter speech
   };
@@ -480,9 +495,8 @@
     resetPlayback();
     scheduleIdleHide();
     requestAnimationFrame(() => {
-      // recompute maxScroll and horizontal offset after layout settles (viewport had 0 size while hidden)
-      measureScrollBounds();
-      applyHorizontalOffset();
+      // recompute box geometry and maxScroll after layout settles (viewport had 0 size while hidden)
+      applyBoxGeometry();
     });
   }
 
@@ -528,16 +542,15 @@
     mirrorHBtn.classList.toggle("bg-cyan-600", state.mirrorH);
     mirrorVBtn.classList.toggle("bg-cyan-600", state.mirrorV);
 
-    applyHorizontalOffset();
+    applyBoxGeometry();
 
     guideLine.style.display = state.guide ? "block" : "none";
     guideBand.style.display = state.guide ? "block" : "none";
 
-    // top third guide band & line position
-    const guideTopPct = 30; // top third
-    guideLine.style.top = guideTopPct + "%";
-    guideBand.style.top = (guideTopPct - 6) + "%";
-    guideBand.style.height = "12%";
+    // guide line/band sit at the vertical center of the (now compact) box
+    guideLine.style.top = "50%";
+    guideBand.style.top = "35%";
+    guideBand.style.height = "30%";
 
     speedLabel.textContent = state.speed.toFixed(2) + "x";
     fontSizeInput.value = state.fontSize;
@@ -550,16 +563,47 @@
     saveSettings();
   }
 
-  // ---------- Horizontal text position (moves the column toward the camera lens) ----------
-  function applyHorizontalOffset() {
-    const px = (state.hOffset / 100) * viewport.clientWidth;
-    offsetWrapper.style.transform = `translateX(${px}px)`;
+  // ---------- Prompt box geometry (position, size, horizontal offset near the camera) ----------
+  const BOX_WIDTH_PCT = 70; // fixed width; hOffset slides it left/right within the remaining space
+
+  function applyBoxGeometry() {
+    const maxShift = (100 - BOX_WIDTH_PCT) / 2;
+    const shiftPct = (state.hOffset / 40) * maxShift;
+    const leftPct = Math.min(100 - BOX_WIDTH_PCT, Math.max(0, maxShift + shiftPct));
+
+    promptBox.style.left = leftPct + "%";
+    promptBox.style.width = BOX_WIDTH_PCT + "%";
+    promptBox.style.top = state.boxTop + "%";
+    promptBox.style.height = state.boxHeight + "%";
+
     hOffsetInput.value = state.hOffset;
+    boxTopInput.value = state.boxTop;
+    boxHeightInput.value = state.boxHeight;
+
+    // Let the box's own height drive how much blank space precedes/follows the script,
+    // so the first/last line scrolls fully into and out of view through the box.
+    const boxPx = promptBox.clientHeight;
+    track.style.paddingTop = boxPx + "px";
+    track.style.paddingBottom = boxPx + "px";
+
+    measureScrollBounds();
   }
 
   function setHOffset(value) {
     state.hOffset = Math.min(40, Math.max(-40, value));
-    applyHorizontalOffset();
+    applyBoxGeometry();
+    saveSettings();
+  }
+
+  function setBoxTop(value) {
+    state.boxTop = Math.min(65, Math.max(2, value));
+    applyBoxGeometry();
+    saveSettings();
+  }
+
+  function setBoxHeight(value) {
+    state.boxHeight = Math.min(75, Math.max(12, value));
+    applyBoxGeometry();
     saveSettings();
   }
 
@@ -567,12 +611,14 @@
   posLeftBtn.addEventListener("click", () => setHOffset(-30));
   posCenterBtn.addEventListener("click", () => setHOffset(0));
   posRightBtn.addEventListener("click", () => setHOffset(30));
+  boxTopInput.addEventListener("input", () => setBoxTop(+boxTopInput.value));
+  boxHeightInput.addEventListener("input", () => setBoxHeight(+boxHeightInput.value));
 
   // ---------- Scroll engine ----------
   function measureScrollBounds() {
     const trackHeight = track.scrollHeight;
-    const viewportHeight = viewport.clientHeight;
-    maxScroll = Math.max(0, trackHeight - viewportHeight);
+    const boxHeightPx = promptBox.clientHeight;
+    maxScroll = Math.max(0, trackHeight - boxHeightPx);
     updateProgressUI();
   }
 
@@ -711,8 +757,7 @@
 
   window.addEventListener("resize", () => {
     if (!prompterView.classList.contains("hidden")) {
-      measureScrollBounds();
-      applyHorizontalOffset();
+      applyBoxGeometry();
     }
   });
 
