@@ -1,0 +1,4 @@
+.claude/
+.vercel/
+*.b64
+node_modules/

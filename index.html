@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Teleprompter Pro</title>
+
+<!-- PWA: installable, works offline, feels like a real app once added to the home screen -->
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Teleprompter">
+<meta name="mobile-web-app-capable" content="yes">
+
+<script src="https://cdn.tailwindcss.com/3.4.10"></script>
+<style>
+  html, body { margin:0; padding:0; background:#000; overflow:hidden; height:100%; }
+  #editorView, #prompterView { height:100vh; height:100dvh; width:100vw; }
+
+  /* The prompter viewport: fixed size, only this scrolls via transform */
+  #prompterViewport {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+    /* Forces Safari/iOS to keep the <video> layer properly contained in normal
+       document stacking order, instead of its hardware-composited layer
+       floating above sibling content regardless of z-index (a known WebKit bug). */
+    isolation: isolate;
+  }
+
+  #prompterTrack {
+    position: relative;
+    will-change: transform;
+    transform: translateY(0px);
+    color: #fff;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    font-weight: 600;
+    text-align: center;
+    padding-top: 100vh; /* so text starts below the fold, scrolls up into view */
+    padding-bottom: 100vh;
+  }
+
+  #guideLine {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: rgba(255,0,60,0.55);
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  #guideBand {
+    position: absolute;
+    left: 0;
+    right: 0;
+    background: rgba(255,255,255,0.06);
+    pointer-events: none;
+    z-index: 15;
+    border-top: 1px solid rgba(255,255,255,0.15);
+    border-bottom: 1px solid rgba(255,255,255,0.15);
+  }
+
+  .mirror-h { transform: scaleX(-1); }
+  .mirror-v { transform: scaleY(-1); }
+  .mirror-hv { transform: scale(-1,-1); }
+
+  /* Nested wrappers keep scroll / mirror / horizontal-offset transforms independent
+     so setting one never clobbers the others (they're separate CSS properties on separate elements).
+     mirrorWrapper carries the explicit z-index so the whole text layer stacks above the
+     camera video directly, instead of relying on z-index bubbling up from the nested track. */
+  #mirrorWrapper {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+  }
+  #offsetWrapper {
+    position: absolute;
+    inset: 0;
+  }
+
+  #cameraFeed {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    background: #000;
+    display: none;
+    z-index: 1;
+  }
+  #cameraFeed.mirrored { transform: scaleX(-1); }
+  #cameraFeed.active { display: block; }
+
+  #recDot {
+    width: 10px; height: 10px; border-radius: 50%; background: #ef4444;
+    animation: recPulse 1.2s ease-in-out infinite;
+  }
+  @keyframes recPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+  #recordBtn.recording { background: #dc2626; }
+  #cameraBtn.active, #recordBtn.active-ready { background: #0891b2; }
+  #voiceBtn.active { background: #0891b2; }
+  #voiceBtn.speaking { background: #16a34a; }
+
+  #voiceLevelFill {
+    transition: width 0.08s linear, background-color 0.15s ease;
+  }
+
+  #settingsPanel {
+    padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+  }
+  #controls {
+    padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
+  }
+
+  #controls {
+    transition: opacity 0.4s ease, transform 0.4s ease;
+  }
+  #controls.hidden-controls {
+    opacity: 0;
+    transform: translateY(12px);
+    pointer-events: none;
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 6px;
+    background: #374151;
+    border-radius: 999px;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #22d3ee;
+    cursor: pointer;
+    box-shadow: 0 0 0 2px rgba(255,255,255,0.2);
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #22d3ee;
+    cursor: pointer;
+    border: none;
+  }
+
+  .icon-btn {
+    @apply flex items-center justify-center rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-100 transition-colors;
+  }
+
+  textarea#scriptInput {
+    tab-size: 2;
+  }
+
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-track { background: #111827; }
+  ::-webkit-scrollbar-thumb { background: #374151; border-radius: 6px; }
+</style>
+</head>
+<body class="bg-black text-gray-100">
+
+<!-- ======================= EDITOR VIEW ======================= -->
+<div id="editorView" class="flex flex-col h-screen bg-gray-950">
+  <header class="flex items-center justify-between px-6 py-4 border-b border-gray-800">
+    <h1 class="text-xl font-bold tracking-tight flex items-center gap-2">
+      <span class="text-cyan-400">▮▮</span> Teleprompter Pro
+    </h1>
+    <div class="flex items-center gap-3">
+      <span id="wordCount" class="text-sm text-gray-400">0 palabras · ~0 min</span>
+      <button id="clearBtn" class="px-3 py-1.5 text-sm rounded-md bg-gray-800 hover:bg-red-700 transition-colors">Borrar</button>
+      <button id="startBtn" class="px-5 py-1.5 text-sm font-semibold rounded-md bg-cyan-500 hover:bg-cyan-400 text-black transition-colors">Iniciar Teleprompter ▶</button>
+    </div>
+  </header>
+
+  <main class="flex-1 overflow-hidden p-6">
+    <textarea id="scriptInput"
+      class="w-full h-full resize-none rounded-xl bg-gray-900 border border-gray-800 focus:border-cyan-500 focus:outline-none p-6 text-lg leading-relaxed placeholder-gray-500"
+      placeholder="Pega o escribe aquí tu guion. Soporta textos extremadamente largos (hasta 2 horas de lectura) sin perder fluidez..."
+      spellcheck="false"></textarea>
+  </main>
+
+  <footer class="px-6 py-2 text-xs text-gray-500 border-t border-gray-800">
+    Tu guion se guarda automáticamente en este navegador (localStorage). Atajos en el teleprompter: Espacio = Play/Pausa · ↑/↓ = Velocidad · Esc = Salir.
+  </footer>
+</div>
+
+<!-- ======================= PROMPTER VIEW ======================= -->
+<div id="prompterView" class="hidden fixed inset-0 bg-black">
+  <div id="prompterViewport">
+    <video id="cameraFeed" autoplay muted playsinline></video>
+    <div id="guideBand"></div>
+    <div id="guideLine"></div>
+    <div id="mirrorWrapper">
+      <div id="offsetWrapper">
+        <div id="prompterTrack"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Recording indicator (top-right, always visible even when controls auto-hide) -->
+  <div id="recIndicator" class="hidden absolute top-4 right-4 z-40 flex items-center gap-2 bg-black/60 rounded-full px-3 py-1.5">
+    <span id="recDot"></span>
+    <span id="recTimer" class="font-mono text-sm text-white">00:00</span>
+  </div>
+
+  <!-- Post-recording review panel -->
+  <div id="reviewPanel" class="hidden absolute inset-0 z-50 bg-black/90 flex items-center justify-center p-6">
+    <div class="w-full max-w-md flex flex-col items-center gap-4">
+      <video id="reviewVideo" controls playsinline class="w-full rounded-xl bg-gray-900 max-h-[60vh]"></video>
+      <div class="flex gap-3 w-full">
+        <button id="shareBtn" class="hidden flex-1 text-center px-4 py-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-black font-semibold">Guardar / Compartir</button>
+        <a id="downloadBtn" class="flex-1 text-center px-4 py-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-black font-semibold" download="teleprompter-grabacion.mp4">Descargar video</a>
+        <button id="discardReviewBtn" class="flex-1 px-4 py-3 rounded-lg bg-gray-800 hover:bg-gray-700">Descartar</button>
+      </div>
+      <p id="saveHint" class="text-xs text-gray-400 text-center">Toca "Guardar / Compartir" y elige "Guardar video" en el menú de iPhone para enviarlo a Fotos.</p>
+    </div>
+  </div>
+
+  <!-- Controls overlay -->
+  <div id="controls" class="absolute bottom-0 left-0 right-0 z-30 p-3 bg-gradient-to-t from-black/90 via-black/70 to-transparent">
+    <div class="max-w-3xl mx-auto flex flex-col gap-2">
+
+      <!-- time / progress -->
+      <div class="flex items-center gap-2 text-xs">
+        <span id="elapsedTime" class="font-mono text-cyan-400 w-12 shrink-0">00:00</span>
+        <input id="progressBar" type="range" min="0" max="1000" value="0" class="flex-1 min-w-0">
+        <span id="remainingTime" class="font-mono text-gray-400 w-12 shrink-0 text-right">00:00</span>
+      </div>
+
+      <!-- primary controls: always visible, sized for touch -->
+      <div class="flex items-center justify-center gap-1.5 flex-wrap">
+        <button id="playPauseBtn" class="icon-btn w-11 h-11 text-lg shrink-0" title="Espacio">▶</button>
+
+        <div class="flex items-center gap-1 shrink-0">
+          <button id="speedDown" class="icon-btn w-10 h-10 text-base" title="Flecha abajo">−</button>
+          <span id="speedLabel" class="text-[11px] w-10 text-center font-mono text-gray-200">1.00x</span>
+          <button id="speedUp" class="icon-btn w-10 h-10 text-base" title="Flecha arriba">+</button>
+        </div>
+
+        <button id="cameraBtn" class="icon-btn w-11 h-11 text-base shrink-0" title="Activar cámara">📷</button>
+        <button id="flipCameraBtn" class="icon-btn w-11 h-11 text-base shrink-0 hidden" title="Cambiar cámara">⟲</button>
+        <button id="recordBtn" class="icon-btn w-14 h-11 text-xs font-semibold shrink-0 hidden" title="Grabar">● REC</button>
+
+        <button id="voiceBtn" class="icon-btn w-11 h-11 text-base shrink-0" title="Auto-pausa por voz">🎙️</button>
+
+        <button id="settingsBtn" class="icon-btn w-11 h-11 text-base shrink-0" title="Ajustes">⚙</button>
+        <button id="exitBtn" class="icon-btn w-11 h-11 text-sm shrink-0" title="Esc">✕</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings drawer: mirror / font / line-height / margin / guide -->
+  <div id="settingsPanel" class="hidden absolute bottom-0 left-0 right-0 z-40 bg-gray-900/97 rounded-t-2xl p-4 max-h-[85vh] max-h-[85dvh] overflow-y-auto">
+    <div class="max-w-md mx-auto flex flex-col gap-3">
+      <div class="flex items-center justify-between">
+        <span class="text-sm font-semibold text-gray-200">Ajustes</span>
+        <button id="closeSettingsBtn" class="icon-btn w-9 h-9 text-sm">✕</button>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button id="mirrorHBtn" class="icon-btn flex-1 h-11 text-sm" title="Espejo horizontal">⇋ Horizontal</button>
+        <button id="mirrorVBtn" class="icon-btn flex-1 h-11 text-sm" title="Espejo vertical">⇋ Vertical</button>
+      </div>
+
+      <div class="flex flex-col gap-2 bg-gray-800 rounded-lg px-3 py-2.5">
+        <div class="flex items-center justify-between">
+          <span class="text-sm text-gray-300">Auto-pausa por voz</span>
+          <button id="voiceToggleBtn" class="icon-btn h-9 px-4 text-xs font-semibold">Activar</button>
+        </div>
+        <p class="text-xs text-gray-500">El texto se detiene cuando dejas de hablar y continúa en cuanto retomas. Usa el micrófono, sin necesidad de encender la cámara.</p>
+        <div id="voiceLevelBar" class="hidden h-2 rounded-full bg-gray-700 overflow-hidden">
+          <div id="voiceLevelFill" class="h-full w-0 bg-cyan-400"></div>
+        </div>
+        <label id="voiceSensitivityRow" class="hidden flex items-center gap-3 text-sm text-gray-300">
+          <span class="w-24 shrink-0">Sensibilidad</span>
+          <input id="voiceSensitivityInput" type="range" min="0" max="100" value="50" class="flex-1 min-w-0">
+        </label>
+      </div>
+
+      <div class="flex flex-col gap-2 bg-gray-800 rounded-lg px-3 py-2.5">
+        <span class="text-sm text-gray-300">Posición del texto (acércalo a la cámara)</span>
+        <div class="flex items-center gap-2">
+          <button id="posLeftBtn" class="icon-btn flex-1 h-10 text-xs">◀ Cámara izq.</button>
+          <button id="posCenterBtn" class="icon-btn flex-1 h-10 text-xs">● Centro</button>
+          <button id="posRightBtn" class="icon-btn flex-1 h-10 text-xs">Cámara der. ▶</button>
+        </div>
+        <input id="hOffsetInput" type="range" min="-40" max="40" value="0" class="w-full">
+      </div>
+
+      <label class="flex items-center gap-3 text-sm text-gray-300 bg-gray-800 rounded-lg px-3 py-2.5">
+        <span class="w-24 shrink-0">Fuente</span>
+        <input id="fontSizeInput" type="range" min="18" max="120" value="48" class="flex-1 min-w-0">
+      </label>
+
+      <label class="flex items-center gap-3 text-sm text-gray-300 bg-gray-800 rounded-lg px-3 py-2.5">
+        <span class="w-24 shrink-0">Interlineado</span>
+        <input id="lineHeightInput" type="range" min="100" max="250" value="150" class="flex-1 min-w-0">
+      </label>
+
+      <label class="flex items-center gap-3 text-sm text-gray-300 bg-gray-800 rounded-lg px-3 py-2.5">
+        <span class="w-24 shrink-0">Margen</span>
+        <input id="marginInput" type="range" min="0" max="35" value="10" class="flex-1 min-w-0">
+      </label>
+
+      <label class="flex items-center gap-3 text-sm text-gray-300 bg-gray-800 rounded-lg px-3 py-2.5">
+        <input id="guideToggle" type="checkbox" checked class="accent-cyan-500 w-5 h-5">
+        Guía de lectura
+      </label>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const STORAGE_KEY = "teleprompter_pro_script_v1";
+  const SETTINGS_KEY = "teleprompter_pro_settings_v1";
+  const WPM = 130; // average speaking words-per-minute, used only for the estimate on the editor screen
+
+  // ---------- Elements ----------
+  const editorView = document.getElementById("editorView");
+  const prompterView = document.getElementById("prompterView");
+  const scriptInput = document.getElementById("scriptInput");
+  const wordCountEl = document.getElementById("wordCount");
+  const startBtn = document.getElementById("startBtn");
+  const clearBtn = document.getElementById("clearBtn");
+
+  const viewport = document.getElementById("prompterViewport");
+  const mirrorWrapper = document.getElementById("mirrorWrapper");
+  const offsetWrapper = document.getElementById("offsetWrapper");
+  const track = document.getElementById("prompterTrack");
+  const guideLine = document.getElementById("guideLine");
+  const guideBand = document.getElementById("guideBand");
+  const controls = document.getElementById("controls");
+
+  const playPauseBtn = document.getElementById("playPauseBtn");
+  const exitBtn = document.getElementById("exitBtn");
+  const speedDown = document.getElementById("speedDown");
+  const speedUp = document.getElementById("speedUp");
+  const speedLabel = document.getElementById("speedLabel");
+
+  const mirrorHBtn = document.getElementById("mirrorHBtn");
+  const mirrorVBtn = document.getElementById("mirrorVBtn");
+  const fontSizeInput = document.getElementById("fontSizeInput");
+  const lineHeightInput = document.getElementById("lineHeightInput");
+  const marginInput = document.getElementById("marginInput");
+  const guideToggle = document.getElementById("guideToggle");
+  const hOffsetInput = document.getElementById("hOffsetInput");
+  const posLeftBtn = document.getElementById("posLeftBtn");
+  const posCenterBtn = document.getElementById("posCenterBtn");
+  const posRightBtn = document.getElementById("posRightBtn");
+
+  const elapsedTimeEl = document.getElementById("elapsedTime");
+  const remainingTimeEl = document.getElementById("remainingTime");
+  const progressBar = document.getElementById("progressBar");
+
+  const cameraFeed = document.getElementById("cameraFeed");
+  const cameraBtn = document.getElementById("cameraBtn");
+  const flipCameraBtn = document.getElementById("flipCameraBtn");
+  const recordBtn = document.getElementById("recordBtn");
+  const recIndicator = document.getElementById("recIndicator");
+  const recTimer = document.getElementById("recTimer");
+  const reviewPanel = document.getElementById("reviewPanel");
+  const reviewVideo = document.getElementById("reviewVideo");
+  const shareBtn = document.getElementById("shareBtn");
+  const downloadBtn = document.getElementById("downloadBtn");
+  const discardReviewBtn = document.getElementById("discardReviewBtn");
+  const saveHint = document.getElementById("saveHint");
+
+  const settingsBtn = document.getElementById("settingsBtn");
+  const closeSettingsBtn = document.getElementById("closeSettingsBtn");
+  const settingsPanel = document.getElementById("settingsPanel");
+
+  const voiceBtn = document.getElementById("voiceBtn");
+  const voiceToggleBtn = document.getElementById("voiceToggleBtn");
+  const voiceLevelBar = document.getElementById("voiceLevelBar");
+  const voiceLevelFill = document.getElementById("voiceLevelFill");
+  const voiceSensitivityRow = document.getElementById("voiceSensitivityRow");
+  const voiceSensitivityInput = document.getElementById("voiceSensitivityInput");
+
+  // ---------- State ----------
+  let state = {
+    speed: 1.0,          // multiplier, pixels-per-second base * speed
+    fontSize: 48,
+    lineHeight: 150,      // percent
+    margin: 10,           // percent each side
+    mirrorH: false,
+    mirrorV: false,
+    guide: true,
+    hOffset: 0,          // percent of viewport width, -40..40, shifts text column toward the camera lens
+    voiceAutoPause: false,
+    voiceSensitivity: 50 // 0..100, higher = reacts to quieter speech
+  };
+
+  let playing = false;
+  let rafId = null;
+  let lastFrameTime = 0;
+  let scrollY = 0;           // current scroll offset in px (positive = scrolled down)
+  let maxScroll = 0;         // computed once track height is known
+  let basePxPerSecond = 40;  // baseline scroll speed at 1.0x
+  let startTimestamp = null;
+  let pausedElapsed = 0;
+  let idleTimer = null;
+
+  // ---------- Persistence ----------
+  function loadScript() {
+    try {
+      return localStorage.getItem(STORAGE_KEY) || "";
+    } catch (e) { return ""; }
+  }
+
+  function saveScript(text) {
+    try { localStorage.setItem(STORAGE_KEY, text); } catch (e) {}
+  }
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (raw) Object.assign(state, JSON.parse(raw));
+    } catch (e) {}
+    // Never auto-activate the microphone on load, even if it was on last session —
+    // only the voiceSensitivity preference carries over.
+    state.voiceAutoPause = false;
+  }
+
+  function saveSettings() {
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(state)); } catch (e) {}
+  }
+
+  // ---------- Editor ----------
+  let saveDebounce = null;
+  function onInput() {
+    updateWordCount();
+    clearTimeout(saveDebounce);
+    saveDebounce = setTimeout(() => saveScript(scriptInput.value), 300);
+  }
+
+  function updateWordCount() {
+    const text = scriptInput.value.trim();
+    const words = text.length === 0 ? 0 : text.split(/\s+/).length;
+    const minutes = words === 0 ? 0 : Math.round(words / WPM);
+    wordCountEl.textContent = `${words.toLocaleString("es")} palabras · ~${minutes} min`;
+  }
+
+  scriptInput.addEventListener("input", onInput);
+
+  clearBtn.addEventListener("click", () => {
+    if (scriptInput.value.trim().length === 0) return;
+    if (confirm("¿Borrar todo el guion? Esta acción no se puede deshacer.")) {
+      scriptInput.value = "";
+      saveScript("");
+      updateWordCount();
+    }
+  });
+
+  startBtn.addEventListener("click", enterPrompter);
+
+  // ---------- Entering / exiting prompter ----------
+  function enterPrompter() {
+    const text = scriptInput.value;
+    if (text.trim().length === 0) {
+      alert("Escribe o pega un guion antes de iniciar.");
+      return;
+    }
+    buildTrackContent(text);
+    applyStyles();
+    editorView.classList.add("hidden");
+    prompterView.classList.remove("hidden");
+    resetPlayback();
+    scheduleIdleHide();
+    requestAnimationFrame(() => {
+      // recompute maxScroll and horizontal offset after layout settles (viewport had 0 size while hidden)
+      measureScrollBounds();
+      applyHorizontalOffset();
+    });
+  }
+
+  function exitPrompter() {
+    pause();
+    stopCamera();
+    if (state.voiceAutoPause) disableVoiceAutoPause();
+    prompterView.classList.add("hidden");
+    editorView.classList.remove("hidden");
+    clearTimeout(idleTimer);
+    controls.classList.remove("hidden-controls");
+  }
+
+  exitBtn.addEventListener("click", exitPrompter);
+
+  settingsBtn.addEventListener("click", () => {
+    settingsPanel.classList.remove("hidden");
+  });
+  closeSettingsBtn.addEventListener("click", () => {
+    settingsPanel.classList.add("hidden");
+  });
+
+  // Build track content once as plain text nodes split by paragraphs.
+  // Using a single text block (CSS white-space: pre-wrap) keeps DOM node count
+  // minimal (O(1)) regardless of script length, which is key to handling
+  // multi-hour scripts without layout/paint slowdowns.
+  function buildTrackContent(text) {
+    track.textContent = text;
+  }
+
+  // ---------- Style application ----------
+  function applyStyles() {
+    track.style.fontSize = state.fontSize + "px";
+    track.style.lineHeight = (state.lineHeight / 100).toFixed(2);
+    track.style.paddingLeft = state.margin + "%";
+    track.style.paddingRight = state.margin + "%";
+
+    mirrorWrapper.classList.remove("mirror-h", "mirror-v", "mirror-hv");
+    if (state.mirrorH && state.mirrorV) mirrorWrapper.classList.add("mirror-hv");
+    else if (state.mirrorH) mirrorWrapper.classList.add("mirror-h");
+    else if (state.mirrorV) mirrorWrapper.classList.add("mirror-v");
+
+    mirrorHBtn.classList.toggle("bg-cyan-600", state.mirrorH);
+    mirrorVBtn.classList.toggle("bg-cyan-600", state.mirrorV);
+
+    applyHorizontalOffset();
+
+    guideLine.style.display = state.guide ? "block" : "none";
+    guideBand.style.display = state.guide ? "block" : "none";
+
+    // top third guide band & line position
+    const guideTopPct = 30; // top third
+    guideLine.style.top = guideTopPct + "%";
+    guideBand.style.top = (guideTopPct - 6) + "%";
+    guideBand.style.height = "12%";
+
+    speedLabel.textContent = state.speed.toFixed(2) + "x";
+    fontSizeInput.value = state.fontSize;
+    lineHeightInput.value = state.lineHeight;
+    marginInput.value = state.margin;
+    guideToggle.checked = state.guide;
+
+    updateVoiceUI();
+
+    saveSettings();
+  }
+
+  // ---------- Horizontal text position (moves the column toward the camera lens) ----------
+  function applyHorizontalOffset() {
+    const px = (state.hOffset / 100) * viewport.clientWidth;
+    offsetWrapper.style.transform = `translateX(${px}px)`;
+    hOffsetInput.value = state.hOffset;
+  }
+
+  function setHOffset(value) {
+    state.hOffset = Math.min(40, Math.max(-40, value));
+    applyHorizontalOffset();
+    saveSettings();
+  }
+
+  hOffsetInput.addEventListener("input", () => setHOffset(+hOffsetInput.value));
+  posLeftBtn.addEventListener("click", () => setHOffset(-30));
+  posCenterBtn.addEventListener("click", () => setHOffset(0));
+  posRightBtn.addEventListener("click", () => setHOffset(30));
+
+  // ---------- Scroll engine ----------
+  function measureScrollBounds() {
+    const trackHeight = track.scrollHeight;
+    const viewportHeight = viewport.clientHeight;
+    maxScroll = Math.max(0, trackHeight - viewportHeight);
+    updateProgressUI();
+  }
+
+  function resetPlayback() {
+    scrollY = 0;
+    pausedElapsed = 0;
+    startTimestamp = null;
+    applyTransform();
+    updateTimeUI(0);
+    setPlayIcon(false);
+    playing = false;
+  }
+
+  function applyTransform() {
+    track.style.transform = `translateY(${-scrollY}px)`;
+  }
+
+  function play() {
+    if (playing) return;
+    playing = true;
+    setPlayIcon(true);
+    lastFrameTime = performance.now();
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function pause() {
+    playing = false;
+    setPlayIcon(false);
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+
+  function togglePlay() {
+    if (playing) pause(); else play();
+  }
+
+  function setPlayIcon(isPlaying) {
+    playPauseBtn.textContent = isPlaying ? "❚❚" : "▶";
+  }
+
+  function tick(now) {
+    if (!playing) return;
+    const dt = (now - lastFrameTime) / 1000; // seconds
+    lastFrameTime = now;
+
+    const pxPerSecond = basePxPerSecond * state.speed;
+    scrollY += pxPerSecond * dt;
+
+    if (scrollY >= maxScroll) {
+      scrollY = maxScroll;
+      applyTransform();
+      updateTimeUI(elapsedSeconds());
+      pause();
+      return;
+    }
+
+    applyTransform();
+    updateTimeUI(elapsedSeconds());
+    rafId = requestAnimationFrame(tick);
+  }
+
+  let elapsedAccum = 0;
+  function elapsedSeconds() {
+    // derive elapsed from scrollY / speed-adjusted rate for consistent display
+    return scrollY / (basePxPerSecond * state.speed);
+  }
+
+  function updateTimeUI(elapsed) {
+    elapsedTimeEl.textContent = formatTime(elapsed);
+    const remainingPx = Math.max(0, maxScroll - scrollY);
+    const remainingSec = remainingPx / (basePxPerSecond * state.speed);
+    remainingTimeEl.textContent = formatTime(remainingSec);
+    updateProgressUI();
+  }
+
+  function updateProgressUI() {
+    if (maxScroll <= 0) {
+      progressBar.value = 0;
+      return;
+    }
+    progressBar.value = Math.round((scrollY / maxScroll) * 1000);
+  }
+
+  function formatTime(totalSeconds) {
+    if (!isFinite(totalSeconds) || totalSeconds < 0) totalSeconds = 0;
+    const m = Math.floor(totalSeconds / 60);
+    const s = Math.floor(totalSeconds % 60);
+    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+
+  // Manual seek via progress bar
+  let seeking = false;
+  progressBar.addEventListener("input", () => {
+    seeking = true;
+    const pct = progressBar.value / 1000;
+    scrollY = pct * maxScroll;
+    applyTransform();
+    updateTimeUI(elapsedSeconds());
+  });
+  progressBar.addEventListener("change", () => { seeking = false; });
+
+  // ---------- Controls ----------
+  playPauseBtn.addEventListener("click", togglePlay);
+
+  speedUp.addEventListener("click", () => changeSpeed(0.05));
+  speedDown.addEventListener("click", () => changeSpeed(-0.05));
+
+  function changeSpeed(delta) {
+    state.speed = Math.min(5, Math.max(0.1, +(state.speed + delta).toFixed(2)));
+    speedLabel.textContent = state.speed.toFixed(2) + "x";
+    saveSettings();
+  }
+
+  mirrorHBtn.addEventListener("click", () => { state.mirrorH = !state.mirrorH; applyStyles(); });
+  mirrorVBtn.addEventListener("click", () => { state.mirrorV = !state.mirrorV; applyStyles(); });
+
+  fontSizeInput.addEventListener("input", () => {
+    state.fontSize = +fontSizeInput.value;
+    applyStyles();
+    measureScrollBounds();
+  });
+  lineHeightInput.addEventListener("input", () => {
+    state.lineHeight = +lineHeightInput.value;
+    applyStyles();
+    measureScrollBounds();
+  });
+  marginInput.addEventListener("input", () => {
+    state.margin = +marginInput.value;
+    applyStyles();
+    measureScrollBounds();
+  });
+  guideToggle.addEventListener("change", () => {
+    state.guide = guideToggle.checked;
+    applyStyles();
+  });
+
+  window.addEventListener("resize", () => {
+    if (!prompterView.classList.contains("hidden")) {
+      measureScrollBounds();
+      applyHorizontalOffset();
+    }
+  });
+
+  // ---------- Keyboard shortcuts ----------
+  document.addEventListener("keydown", (e) => {
+    if (prompterView.classList.contains("hidden")) return;
+
+    switch (e.code) {
+      case "Space":
+        e.preventDefault();
+        togglePlay();
+        wakeControls();
+        break;
+      case "ArrowUp":
+        e.preventDefault();
+        changeSpeed(0.05);
+        wakeControls();
+        break;
+      case "ArrowDown":
+        e.preventDefault();
+        changeSpeed(-0.05);
+        wakeControls();
+        break;
+      case "Escape":
+        e.preventDefault();
+        exitPrompter();
+        break;
+    }
+  });
+
+  // ---------- Auto-hide controls on inactivity ----------
+  function wakeControls() {
+    controls.classList.remove("hidden-controls");
+    scheduleIdleHide();
+  }
+
+  function scheduleIdleHide() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (playing) controls.classList.add("hidden-controls");
+    }, 3000);
+  }
+
+  ["mousemove", "mousedown", "touchstart", "keydown"].forEach((evt) => {
+    document.addEventListener(evt, () => {
+      if (!prompterView.classList.contains("hidden")) wakeControls();
+    });
+  });
+
+  // ---------- Camera + recording ----------
+  let cameraStream = null;
+  let facingMode = "user"; // "user" = frontal, "environment" = trasera
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let recordedMimeType = "video/mp4";
+  let recStartTime = 0;
+  let recTimerInterval = null;
+  let lastReviewUrl = null;
+
+  function isSecureEnough() {
+    return location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1";
+  }
+
+  async function toggleCamera() {
+    if (cameraStream) {
+      stopCamera();
+      return;
+    }
+    if (!isSecureEnough()) {
+      alert("La cámara solo funciona en una página con HTTPS (o localhost). Abre esta app desde la dirección https:// que te dieron, no desde un archivo local.");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      alert("Este navegador no soporta acceso a la cámara.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode },
+        audio: true
+      });
+      cameraStream = stream;
+      cameraFeed.srcObject = stream;
+      cameraFeed.classList.add("active");
+      cameraFeed.classList.toggle("mirrored", facingMode === "user");
+      viewport.classList.add("camera-on");
+      cameraBtn.classList.add("active");
+      cameraBtn.textContent = "📷✓";
+      flipCameraBtn.classList.remove("hidden");
+      recordBtn.classList.remove("hidden");
+    } catch (err) {
+      alert("No se pudo acceder a la cámara/micrófono: " + err.message);
+    }
+  }
+
+  function stopCamera() {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      stopRecording();
+    }
+    if (cameraStream) {
+      cameraStream.getTracks().forEach((t) => t.stop());
+      cameraStream = null;
+    }
+    cameraFeed.srcObject = null;
+    cameraFeed.classList.remove("active");
+    viewport.classList.remove("camera-on");
+    cameraBtn.classList.remove("active");
+    cameraBtn.textContent = "📷";
+    flipCameraBtn.classList.add("hidden");
+    recordBtn.classList.add("hidden");
+  }
+
+  async function flipCamera() {
+    facingMode = facingMode === "user" ? "environment" : "user";
+    if (!cameraStream) return;
+    cameraStream.getTracks().forEach((t) => t.stop());
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode },
+        audio: true
+      });
+      cameraStream = stream;
+      cameraFeed.srcObject = stream;
+      cameraFeed.classList.toggle("mirrored", facingMode === "user");
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        // swapping the stream mid-recording is not reliable; stop the old recorder segment
+        stopRecording();
+      }
+    } catch (err) {
+      alert("No se pudo cambiar de cámara: " + err.message);
+    }
+  }
+
+  function pickMimeType() {
+    const candidates = [
+      "video/mp4;codecs=h264,aac",
+      "video/mp4",
+      "video/webm;codecs=vp9,opus",
+      "video/webm;codecs=vp8,opus",
+      "video/webm"
+    ];
+    for (const type of candidates) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported(type)) return type;
+    }
+    return "";
+  }
+
+  function startRecording() {
+    if (!cameraStream) return;
+    recordedChunks = [];
+    recordedMimeType = pickMimeType();
+    const opts = recordedMimeType ? { mimeType: recordedMimeType } : undefined;
+    try {
+      mediaRecorder = new MediaRecorder(cameraStream, opts);
+    } catch (err) {
+      alert("No se pudo iniciar la grabación: " + err.message);
+      return;
+    }
+    mediaRecorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+    };
+    mediaRecorder.onstop = onRecordingStopped;
+    mediaRecorder.start(1000);
+
+    recordBtn.textContent = "■ STOP";
+    recordBtn.classList.add("recording");
+    recIndicator.classList.remove("hidden");
+    recStartTime = performance.now();
+    recTimerInterval = setInterval(updateRecTimer, 250);
+  }
+
+  function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      mediaRecorder.stop();
+    }
+    recordBtn.textContent = "● REC";
+    recordBtn.classList.remove("recording");
+    recIndicator.classList.add("hidden");
+    clearInterval(recTimerInterval);
+  }
+
+  function toggleRecording() {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+  }
+
+  function updateRecTimer() {
+    const elapsed = (performance.now() - recStartTime) / 1000;
+    recTimer.textContent = formatTime(elapsed);
+  }
+
+  let lastReviewFile = null;
+
+  function onRecordingStopped() {
+    if (recordedChunks.length === 0) return;
+    const mimeType = recordedMimeType || "video/webm";
+    const blob = new Blob(recordedChunks, { type: mimeType });
+    if (lastReviewUrl) URL.revokeObjectURL(lastReviewUrl);
+    lastReviewUrl = URL.createObjectURL(blob);
+
+    const ext = mimeType.includes("mp4") ? "mp4" : "webm";
+    const filename = `teleprompter-grabacion.${ext}`;
+    lastReviewFile = new File([blob], filename, { type: mimeType });
+
+    reviewVideo.src = lastReviewUrl;
+    downloadBtn.href = lastReviewUrl;
+    downloadBtn.setAttribute("download", filename);
+
+    // iOS Safari's <a download> often does nothing for blob video URLs — the native
+    // share sheet (with a direct "Save Video" to Photos option) is the reliable path there.
+    const canUseShare = !!(navigator.canShare && navigator.canShare({ files: [lastReviewFile] }));
+    if (canUseShare) {
+      shareBtn.classList.remove("hidden");
+      downloadBtn.classList.add("hidden");
+      saveHint.textContent = 'Toca "Guardar / Compartir" y elige "Guardar video" en el menú de iPhone para enviarlo a Fotos.';
+    } else {
+      shareBtn.classList.add("hidden");
+      downloadBtn.classList.remove("hidden");
+      saveHint.textContent = 'Toca "Descargar video". Si no pasa nada, mantén presionado el video de arriba y elige "Guardar en Fotos".';
+    }
+
+    reviewPanel.classList.remove("hidden");
+  }
+
+  shareBtn.addEventListener("click", async () => {
+    if (!lastReviewFile) return;
+    try {
+      await navigator.share({ files: [lastReviewFile], title: "Grabación del teleprompter" });
+    } catch (err) {
+      if (err && err.name !== "AbortError") {
+        alert("No se pudo abrir el menú para guardar: " + err.message + "\nIntenta mantener presionado el video y elegir 'Guardar en Fotos'.");
+      }
+    }
+  });
+
+  discardReviewBtn.addEventListener("click", () => {
+    reviewPanel.classList.add("hidden");
+    reviewVideo.pause();
+    reviewVideo.removeAttribute("src");
+    reviewVideo.load();
+  });
+
+  cameraBtn.addEventListener("click", toggleCamera);
+  flipCameraBtn.addEventListener("click", flipCamera);
+  recordBtn.addEventListener("click", toggleRecording);
+
+  // ---------- Voice-activated auto-pause ----------
+  // Uses the Web Audio API to measure microphone volume (voice activity detection),
+  // not speech-to-text: it only needs to know "is someone talking", not what they're
+  // saying. Scrolling auto-resumes the instant speech is detected and auto-pauses
+  // after a short silence, so the reader never has to touch play/pause by hand.
+  let voiceStream = null;
+  let voiceAudioCtx = null;
+  let voiceAnalyser = null;
+  let voiceDataArray = null;
+  let voiceRafId = null;
+  let lastSpeechTime = 0;
+  const VOICE_SILENCE_MS = 1000;
+
+  function voiceThreshold() {
+    // sensitivity 0 (least sensitive) -> 100 (most sensitive)
+    return 0.09 - (state.voiceSensitivity / 100) * 0.075;
+  }
+
+  async function enableVoiceAutoPause() {
+    if (!isSecureEnough()) {
+      alert("El micrófono solo funciona en una página con HTTPS (o localhost).");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      alert("Este navegador no soporta acceso al micrófono.");
+      return;
+    }
+    try {
+      voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      alert("No se pudo acceder al micrófono: " + err.message);
+      return;
+    }
+
+    voiceAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = voiceAudioCtx.createMediaStreamSource(voiceStream);
+    voiceAnalyser = voiceAudioCtx.createAnalyser();
+    voiceAnalyser.fftSize = 512;
+    voiceDataArray = new Uint8Array(voiceAnalyser.fftSize);
+    source.connect(voiceAnalyser);
+
+    state.voiceAutoPause = true;
+    lastSpeechTime = performance.now();
+    saveSettings();
+    updateVoiceUI();
+    voiceLoop();
+  }
+
+  function disableVoiceAutoPause() {
+    state.voiceAutoPause = false;
+    saveSettings();
+    if (voiceRafId) cancelAnimationFrame(voiceRafId);
+    voiceRafId = null;
+    if (voiceStream) {
+      voiceStream.getTracks().forEach((t) => t.stop());
+      voiceStream = null;
+    }
+    if (voiceAudioCtx) {
+      voiceAudioCtx.close();
+      voiceAudioCtx = null;
+    }
+    voiceAnalyser = null;
+    updateVoiceUI();
+  }
+
+  function toggleVoiceAutoPause() {
+    if (state.voiceAutoPause) disableVoiceAutoPause();
+    else enableVoiceAutoPause();
+  }
+
+  function updateVoiceUI() {
+    voiceBtn.classList.toggle("active", state.voiceAutoPause);
+    voiceBtn.classList.toggle("speaking", false);
+    voiceToggleBtn.textContent = state.voiceAutoPause ? "Desactivar" : "Activar";
+    voiceLevelBar.classList.toggle("hidden", !state.voiceAutoPause);
+    voiceSensitivityRow.classList.toggle("hidden", !state.voiceAutoPause);
+    voiceSensitivityInput.value = state.voiceSensitivity;
+    if (!state.voiceAutoPause) voiceLevelFill.style.width = "0%";
+  }
+
+  function voiceLoop() {
+    if (!state.voiceAutoPause || !voiceAnalyser) return;
+    voiceAnalyser.getByteTimeDomainData(voiceDataArray);
+
+    let sumSquares = 0;
+    for (let i = 0; i < voiceDataArray.length; i++) {
+      const v = (voiceDataArray[i] - 128) / 128;
+      sumSquares += v * v;
+    }
+    const rms = Math.sqrt(sumSquares / voiceDataArray.length);
+    const threshold = voiceThreshold();
+    const now = performance.now();
+    const isSpeaking = rms > threshold;
+
+    voiceBtn.classList.toggle("speaking", isSpeaking);
+    voiceLevelFill.style.width = Math.min(100, (rms / (threshold * 2.5)) * 100) + "%";
+    voiceLevelFill.style.backgroundColor = isSpeaking ? "#4ade80" : "#22d3ee";
+
+    if (isSpeaking) {
+      lastSpeechTime = now;
+      if (!playing) play();
+    } else if (playing && now - lastSpeechTime > VOICE_SILENCE_MS) {
+      pause();
+    }
+
+    voiceRafId = requestAnimationFrame(voiceLoop);
+  }
+
+  voiceBtn.addEventListener("click", toggleVoiceAutoPause);
+  voiceToggleBtn.addEventListener("click", toggleVoiceAutoPause);
+  voiceSensitivityInput.addEventListener("input", () => {
+    state.voiceSensitivity = +voiceSensitivityInput.value;
+    saveSettings();
+  });
+
+  // ---------- Init ----------
+  function init() {
+    loadSettings();
+    const saved = loadScript();
+    if (saved) scriptInput.value = saved;
+    updateWordCount();
+  }
+
+  init();
+
+  // ---------- PWA: offline app shell + installability ----------
+  if ("serviceWorker" in navigator && isSecureEnough()) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("service-worker.js").catch(() => {});
+    });
+  }
+})();
+</script>
+</body>
+</html>
