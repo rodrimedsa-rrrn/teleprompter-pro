@@ -320,7 +320,7 @@
 
       <label class="flex items-center gap-3 text-sm text-gray-300 bg-gray-800 rounded-lg px-3 py-2.5">
         <span class="w-24 shrink-0">Margen</span>
-        <input id="marginInput" type="range" min="0" max="35" value="10" class="flex-1 min-w-0">
+        <input id="marginInput" type="range" min="0" max="35" value="4" class="flex-1 min-w-0">
       </label>
 
       <label class="flex items-center gap-3 text-sm text-gray-300 bg-gray-800 rounded-lg px-3 py-2.5">
@@ -407,7 +407,7 @@
     speed: 1.0,          // multiplier, pixels-per-second base * speed
     fontSize: 48,
     lineHeight: 150,      // percent
-    margin: 10,           // percent each side
+    margin: 4,            // percent each side
     mirrorH: false,
     mirrorV: false,
     guide: true,
@@ -564,7 +564,7 @@
   }
 
   // ---------- Prompt box geometry (position, size, horizontal offset near the camera) ----------
-  const BOX_WIDTH_PCT = 70; // fixed width; hOffset slides it left/right within the remaining space
+  const BOX_WIDTH_PCT = 88; // fixed width; hOffset slides it left/right within the remaining space
 
   function applyBoxGeometry() {
     const maxShift = (100 - BOX_WIDTH_PCT) / 2;
